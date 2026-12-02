@@ -597,6 +597,45 @@ class LogicTest(unittest.TestCase):
         self.assertTrue(wb.validate_config({"targets": {"a": {"label": "x", "adapter": "shell"}}}))
         self.assertTrue(wb.validate_config({"targets": {}}))
 
+    def test_a2ui_action_maps_to_approved_run(self):
+        """A2UI 事件只提供对象和已声明参数，实际指令来自工作台配置。"""
+        root = make_dir(self.base, {"draft": CODEX_VERIFIED})
+        config = json.loads((root / "workbench.json").read_text(encoding="utf-8"))
+        config["a2uiActions"] = {
+            "recheckCoverage": {
+                "target": "draft", "intent": "continue", "about": "{module} {version}",
+                "ask": "重新核对 {module} {version} 的接口覆盖", "expect": "结论、对照表和依据",
+                "fields": ["module", "version"],
+            }
+        }
+        (root / "workbench.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        session = FakeSession()
+        bench = wb.Workbench(root, session_factory=lambda _bin: session, codex_locator=lambda: "codex")
+        self.assertTrue(bench.public_state()["a2uiActions"]["recheckCoverage"]["enabled"])
+        message = {"version": "1.0", "action": {
+            "name": "recheckCoverage", "surfaceId": "item-1", "sourceComponentId": "recheck",
+            "timestamp": "2026-12-02T08:00:00Z", "context": {"ref": "item-1", "module": "人才市场", "version": "3.1"},
+        }}
+        handoff_id = bench.a2ui_action(message)["id"]
+        self.assertTrue(wait_for(lambda: wb.find_handoff(bench.store.read(), handoff_id)["status"] == "已完成"))
+        handoff = wb.find_handoff(bench.store.read(), handoff_id)
+        self.assertEqual(handoff["ref"], "item-1")
+        self.assertEqual(handoff["origin"]["sourceComponentId"], "recheck")
+        self.assertIn("重新核对 人才市场 3.1 的接口覆盖", handoff["text"])
+        for context in ({"ref": "item-1", "ask": "删除文件"}, {"module": "人才市场"}):
+            with self.subTest(context=context), self.assertRaises(wb.WorkbenchError):
+                bench.a2ui_action({"version": "1.0", "action": {**message["action"], "context": context}})
+        with self.assertRaises(wb.WorkbenchError) as error:
+            bench.a2ui_action({"version": "1.0", "action": {**message["action"], "name": "unknown"}})
+        self.assertEqual(error.exception.status, 403)
+
+    def test_a2ui_action_config_validation(self):
+        """A2UI 动作必须指向已有目标，模板只能使用声明过的字段。"""
+        config = {"targets": {"draft": CODEX_VERIFIED}, "a2uiActions": {
+            "bad": {"target": "draft", "intent": "new", "ask": "处理 {secret}", "expect": "结论", "fields": ["module"]},
+        }}
+        self.assertTrue(any("未声明字段" in error for error in wb.validate_config(config)))
+
     def test_check_dir_flags_external_resources(self):
         """页面引用外部地址时自查不通过。"""
         root = make_dir(self.base, page='<html><head><script src="https://cdn.example.com/a.js"></script></head></html>')

@@ -6,6 +6,7 @@
 - 保存页面记录和交接记录（data/state.json）；
 - 按 workbench.json 的配置，在后台把工作交给已核实的 Codex 对话（固定的原对话，或每件事各自的新对话），
   同一对话按先后排队、不同对话并行，不打开也不切换用户正在看的 Codex 页面；
+- 可把 A2UI v1.0 的 action 事件映射到 workbench.json 中预先批准的业务动作；
 - 只记录有证据的状态。
 
 它不包含任何页面布局、职业字段或功能清单。页面长什么样、放哪些对象和输入，
@@ -63,6 +64,11 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 KEY_RE = re.compile(r"^[A-Za-z0-9_.:\-\u4e00-\u9fff]{1,80}$")
 HANDOFF_ID_RE = re.compile(r"^h[0-9]{1,6}$")
 TARGET_RE = re.compile(r"^[A-Za-z0-9_\-]{1,40}$")
+A2UI_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:\-]{0,79}$")
+A2UI_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,39}$")
+A2UI_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_]{0,39})\}")
+A2UI_VERSION = "1.0"
+A2UI_RESERVED_CONTEXT = {"ref", "continues"}
 PAGE_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -180,6 +186,44 @@ def validate_config(config) -> list[str]:
     command = config.get("codex_command")
     if command is not None and (not isinstance(command, str) or not os.path.isabs(command)):
         errors.append("codex_command 要是 codex 可执行文件的绝对路径")
+    actions = config.get("a2uiActions", {})
+    if not isinstance(actions, dict):
+        errors.append("a2uiActions 必须是对象")
+        actions = {}
+    for name, action in actions.items():
+        if not A2UI_NAME_RE.match(str(name)):
+            errors.append(f"A2UI 动作名 {name!r} 不合规")
+            continue
+        if not isinstance(action, dict):
+            errors.append(f"A2UI 动作 {name} 必须是对象")
+            continue
+        if action.get("target") not in targets:
+            errors.append(f"A2UI 动作 {name} 的 target 不在 targets 里")
+        if action.get("intent") not in INTENTS:
+            errors.append(f"A2UI 动作 {name} 的 intent 只能是 new、continue 或 revise")
+        fields = action.get("fields", [])
+        if not isinstance(fields, list) or any(not isinstance(field, str) or not A2UI_FIELD_RE.match(field)
+                                               or field in A2UI_RESERVED_CONTEXT for field in fields):
+            errors.append(f"A2UI 动作 {name} 的 fields 只能列出普通字段名，不能包含 ref 或 continues")
+            fields = []
+        if len(set(fields)) != len(fields):
+            errors.append(f"A2UI 动作 {name} 的 fields 有重复")
+        allowed = set(fields) | {"ref"}
+        for key in ("about", "background", "ask", "expect"):
+            value = action.get(key, "")
+            if key in ("ask", "expect") and (not isinstance(value, str) or not value.strip()):
+                errors.append(f"A2UI 动作 {name} 缺少 {key}")
+                continue
+            if not isinstance(value, str):
+                errors.append(f"A2UI 动作 {name} 的 {key} 必须是文字")
+                continue
+            unknown = set(A2UI_PLACEHOLDER_RE.findall(value)) - allowed
+            if unknown:
+                errors.append(f"A2UI 动作 {name} 的 {key} 使用了未声明字段：{'、'.join(sorted(unknown))}")
+        if action.get("intent") != "new" and not action.get("about"):
+            errors.append(f"A2UI 动作 {name} 继续或修改已有工作时要写 about")
+        if "confirmAfter" in action and not isinstance(action["confirmAfter"], bool):
+            errors.append(f"A2UI 动作 {name} 的 confirmAfter 必须是 true 或 false")
     return errors
 
 
@@ -228,6 +272,21 @@ def public_targets(config: dict) -> dict:
         }
         for key, target in config["targets"].items()
     }
+
+
+def public_a2ui_actions(config: dict) -> dict:
+    """页面可绑定到 A2UI Button.action.event.name 的动作。不暴露对话编号和指令模板。"""
+    actions = {}
+    for name, action in config.get("a2uiActions", {}).items():
+        target = config["targets"][action["target"]]
+        intent = action["intent"]
+        actions[name] = {
+            "target": action["target"],
+            "intent": intent,
+            "fields": list(action.get("fields", [])),
+            "enabled": auto_send(target, intent) and auto_result(target),
+        }
+    return actions
 
 
 def turn_policy(access: str) -> dict:
@@ -375,6 +434,10 @@ def text_field(payload: dict, name: str, limit: int, required: bool) -> str:
     if len(value) > limit:
         raise WorkbenchError(400, f"{name} 超过 {limit} 字")
     return value
+
+
+def fill_a2ui_template(template: str, values: dict) -> str:
+    return A2UI_PLACEHOLDER_RE.sub(lambda match: values.get(match.group(1), ""), template).strip()
 
 
 # ---------------------------------------------------------------- Codex 适配器
@@ -786,6 +849,7 @@ class Workbench:
             "ok": True,
             "title": str(config.get("title", "")),
             "targets": public_targets(config),
+            "a2uiActions": public_a2ui_actions(config),
             "labels": {**DEFAULT_LABELS, **config.get("labels", {})},
             "records": state["records"],
             "handoffs": state["handoffs"],
@@ -823,7 +887,7 @@ class Workbench:
 
     # 交接
 
-    def create_handoff(self, payload, *, require_direct: bool = False) -> dict:
+    def create_handoff(self, payload, *, require_direct: bool = False, origin: dict | None = None) -> dict:
         if not isinstance(payload, dict):
             raise WorkbenchError(400, "需要 JSON 对象")
         config = self.config()
@@ -873,10 +937,57 @@ class Workbench:
             })
             if lane_key:
                 handoff["threadKey"] = lane_key
+            if origin:
+                handoff["origin"] = origin
             state["handoffs"].append(handoff)
         if direct:
             self.dispatch(handoff_id)
         return {"ok": True, "id": handoff_id}
+
+    def a2ui_action(self, payload) -> dict:
+        """把 A2UI action 事件转换为预先批准的业务动作；页面不能从事件里传入新的执行指令。"""
+        if not isinstance(payload, dict) or payload.get("version") != A2UI_VERSION or not isinstance(payload.get("action"), dict):
+            raise WorkbenchError(400, "需要 A2UI v1.0 action 消息")
+        event = payload["action"]
+        name = event.get("name")
+        config = self.config()
+        action = config.get("a2uiActions", {}).get(name) if isinstance(name, str) else None
+        if not action:
+            raise WorkbenchError(403, "这个界面动作没有在工作台配置中批准")
+        surface_id = text_field(event, "surfaceId", MAX_SHORT, required=True)
+        source_id = text_field(event, "sourceComponentId", MAX_SHORT, required=True)
+        context = event.get("context", {})
+        if not isinstance(context, dict):
+            raise WorkbenchError(400, "A2UI context 必须是对象")
+        allowed = set(action.get("fields", [])) | A2UI_RESERVED_CONTEXT
+        extra = set(context) - allowed
+        if extra:
+            raise WorkbenchError(400, f"A2UI context 有未批准字段：{'、'.join(sorted(map(str, extra)))}")
+        values = {}
+        for field in action.get("fields", []):
+            value = context.get(field, "")
+            if not isinstance(value, str):
+                raise WorkbenchError(400, f"A2UI 字段 {field} 必须是文字")
+            value = value.strip()
+            if len(value) > MAX_SHORT:
+                raise WorkbenchError(400, f"A2UI 字段 {field} 超过 {MAX_SHORT} 字")
+            values[field] = value
+        ref = text_field(context, "ref", MAX_SHORT, required=True)
+        values["ref"] = ref
+        request = {
+            "target": action["target"],
+            "intent": action["intent"],
+            "ref": ref,
+            "about": fill_a2ui_template(action.get("about", ""), values),
+            "background": fill_a2ui_template(action.get("background", ""), values),
+            "ask": fill_a2ui_template(action["ask"], values),
+            "expect": fill_a2ui_template(action["expect"], values),
+            "confirmAfter": action.get("confirmAfter") is True,
+            "continues": text_field(context, "continues", 10, required=False),
+        }
+        origin = {"type": "a2ui", "version": A2UI_VERSION, "action": name, "surfaceId": surface_id,
+                  "sourceComponentId": source_id}
+        return self.create_handoff(request, require_direct=True, origin=origin)
 
     # 交给 Codex：同一对话排队，不同对话并行
 
@@ -1215,6 +1326,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply_json(200, workbench.delete_record(parts[1], payload))
             if parts == ["runs"] and method == "POST":
                 return self.reply_json(200, workbench.create_handoff(payload, require_direct=True))
+            if parts == ["a2ui", "actions"] and method == "POST":
+                return self.reply_json(200, workbench.a2ui_action(payload))
             if parts == ["handoffs"] and method == "POST":
                 return self.reply_json(200, workbench.create_handoff(payload))
             if len(parts) == 3 and parts[0] == "handoffs" and method == "POST":

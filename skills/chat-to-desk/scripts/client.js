@@ -72,6 +72,9 @@
     // 在后台交给 Agent：{ target, intent: "new"|"continue"|"revise", about, ref, background, ask, expect, confirmAfter, continues }
     // 同一对话按先后排队，不同对话并行；不会打开或切换用户正在看的 Codex 页面
     run: (fields) => call("POST", "/api/runs", fields),
+    // 接收 A2UI v1.0 action 消息或 ActionPayload；只执行 workbench.json 中已批准的 a2uiActions
+    a2uiAction: (message) =>
+      call("POST", "/api/a2ui/actions", message && message.version ? message : { version: "1.0", action: message }),
     // 重新查一次最新情况（不会重新发送）
     refresh: (id) => call("POST", handoffPath(id, "refresh"), {}),
     // 待确认的事由用户自己处理完（例如他本人发出了回复）后记一笔；工作台本身不做这类动作
